@@ -98,7 +98,11 @@ def main():
     ap.add_argument("--simplify", type=float, default=0.4, help="contour tolerance in voxels (0=off)")
     ap.add_argument("--drop", default="External", help="comma list of structure names to exclude")
     ap.add_argument("--crop-margin", type=float, default=15.0,
-                    help="mm margin kept around the non-air (> -1024 HU) region (<0 = no crop)")
+                    help="mm margin kept around the non-air (> -1024 HU) region, top/sides (<0 = no crop)")
+    ap.add_argument("--floor-mm", type=float, default=25.0,
+                    help="inferior crop: mm kept below the base of the mandible")
+    ap.add_argument("--floor-match", default="mandible",
+                    help="substring of the structure name whose lowest slice sets the floor")
     ap.add_argument("--air", type=float, default=-1024.0, help="background HU sentinel")
     ap.add_argument("--no-images", action="store_true")
     args = ap.parse_args()
@@ -143,17 +147,30 @@ def main():
             struct_polys.append(polys)
     print(f"kept {len(structures)} structures (dropped: {sorted(drop)})")
 
-    # ---- crop to a margin around the non-air region ----
+    # ---- crop ----
+    # Inferior (bottom) limit is a fixed distance below the mandible, so the wide shoulders
+    # don't blow up the box; top/anterior/posterior/lateral use the 15 mm threshold margin.
     if args.crop_margin >= 0:
         body = vol > (args.air + 0.5)
+        mand_z = [z for s, polys in zip(structures, struct_polys)
+                  if args.floor_match.lower() in s["name"].lower()
+                  for (z, _) in polys]
+        if mand_z:
+            z_floor = max(0, min(mand_z) - int(np.ceil(args.floor_mm / sz)))
+            body[:z_floor] = False              # exclude everything below when sizing the box
+        else:
+            z_floor = None
+            print(f"  (no structure matching '{args.floor_match}'; using threshold for the floor)")
         zz, yy, xx = np.where(body)
-        mz, my, mx = (int(np.ceil(args.crop_margin / s)) for s in (sz, sy, sx))
-        z0, z1 = max(0, zz.min() - mz), min(NZ, zz.max() + 1 + mz)
+        mtop, my, mx = (int(np.ceil(args.crop_margin / s)) for s in (sz, sy, sx))
+        z0 = z_floor if z_floor is not None else max(0, zz.min() - mtop)
+        z1 = min(NZ, zz.max() + 1 + mtop)
         y0, y1 = max(0, yy.min() - my), min(NY, yy.max() + 1 + my)
         x0, x1 = max(0, xx.min() - mx), min(NX, xx.max() + 1 + mx)
         vol = np.ascontiguousarray(vol[z0:z1, y0:y1, x0:x1])
         NZ, NY, NX = vol.shape
-        print(f"cropped to {NX}x{NY}x{NZ} (origin x{x0} y{y0} z{z0})")
+        floor_desc = f"{args.floor_mm}mm below {args.floor_match}" if mand_z else "threshold"
+        print(f"cropped to {NX}x{NY}x{NZ} (origin x{x0} y{y0} z{z0}); floor: {floor_desc}")
     else:
         x0 = y0 = z0 = 0
 

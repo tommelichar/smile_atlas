@@ -2,17 +2,21 @@
 """
 Offline preprocessor for the static CT atlas viewer.
 
-Reads a folder of *decompressed* DICOM CT slices + one RTSTRUCT, and produces:
-  data/manifest.json   - geometry, window, structure list
-  data/contours.json   - contour polylines in pixel coords, indexed by slice
-  data/slices/NNN.webp - one bone-windowed 8-bit grayscale image per slice
+Reads a NIfTI CT volume + a DICOM RTSTRUCT (contours), and produces:
+  data/manifest.json   - volume geometry (nx/ny/nz + mm spacing), window, structure list
+  data/contours.json   - contour polylines per plane { axial:[...], coronal:{}, sagittal:{} }
+  data/slices/NNN.webp - one bone-windowed 8-bit axial image per (cropped) slice
 
-Everything the browser needs is static after this runs. Nothing here happens
-at runtime -- this is the "cache/compute beforehand" step.
+Everything the browser needs is static after this runs. Nothing here happens at
+runtime -- this is the "cache/compute beforehand" step.
+
+The NIfTI is reoriented to LPS voxel order (x=Left+, y=Posterior+, z=Superior+) so the
+axial/coronal/sagittal conventions match. Contours (DICOM patient/LPS mm) are mapped into
+that grid through the NIfTI affine, so they line up regardless of how the scan was exported.
 
 Usage:
-  python3 preprocess.py --dicom /path/to/decompressed/dicom --out data
-  python3 preprocess.py --dicom Study2/Case1/dicom --out data --no-images   # contours+manifest only
+  python3 preprocess.py --nifti scan.nii.gz --rtstruct /path/with/rtstruct --out data
+  python3 preprocess.py --nifti scan.nii.gz --rtstruct rt.dcm --drop External --crop-margin 15
 
 Bone window defaults: center 400, width 2000 (good for facial bone).
 """
@@ -24,26 +28,20 @@ import os
 import sys
 
 import numpy as np
+import nibabel as nib
 import pydicom
+import cv2
 
 
-def find_series(dicom_dir):
-    """Split a folder into (sorted CT slices, rtstruct dataset)."""
-    cts, rt = [], None
-    for f in sorted(glob.glob(os.path.join(dicom_dir, "*.dcm"))):
-        try:
+def load_rtstruct(path):
+    """Return an RTSTRUCT dataset from a .dcm file or the first one found in a folder."""
+    if os.path.isdir(path):
+        for f in sorted(glob.glob(os.path.join(path, "*.dcm"))):
             ds = pydicom.dcmread(f, stop_before_pixels=True, force=True)
-        except Exception as e:
-            print(f"  skip {os.path.basename(f)}: {e}", file=sys.stderr)
-            continue
-        mod = ds.get("Modality", "")
-        if mod == "RTSTRUCT":
-            rt = pydicom.dcmread(f, force=True)
-        elif mod == "CT":
-            cts.append((f, ds))
-    # sort axial slices by patient-Z (feet->head increasing)
-    cts.sort(key=lambda t: float(t[1].ImagePositionPatient[2]))
-    return cts, rt
+            if ds.get("Modality") == "RTSTRUCT":
+                return pydicom.dcmread(f, force=True)
+        sys.exit("No RTSTRUCT found in " + path)
+    return pydicom.dcmread(path, force=True)
 
 
 def bone_window(hu, center, width):
@@ -66,7 +64,6 @@ def rdp(points, eps):
     if ll == 0:
         d = np.hypot(diff[:, 0], diff[:, 1])
     else:
-        # perpendicular distance of each point to the start-end line (2D cross)
         d = np.abs(line[0] * diff[:, 1] - line[1] * diff[:, 0]) / ll
     idx = int(np.argmax(d))
     if d[idx] > eps:
@@ -76,137 +73,152 @@ def rdp(points, eps):
     return np.vstack([start, end])
 
 
+def cross_contours(img, eps):
+    """Extract contours of a binary cross-section -> list of flat int polylines."""
+    cs, _ = cv2.findContours(img, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+    out = []
+    for cnt in cs:
+        if len(cnt) < 3:
+            continue
+        if eps > 0:
+            cnt = cv2.approxPolyDP(cnt, eps, True)
+        out.append([int(v) for v in cnt.reshape(-1)])
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--dicom", required=True, help="folder with decompressed CT + RTSTRUCT")
-    ap.add_argument("--out", default="data", help="output data folder")
-    ap.add_argument("--wc", type=float, default=400.0, help="window center (HU)")
-    ap.add_argument("--ww", type=float, default=2000.0, help="window width (HU)")
+    ap.add_argument("--nifti", required=True, help="CT volume (.nii/.nii.gz)")
+    ap.add_argument("--rtstruct", required=True, help="RTSTRUCT .dcm or folder containing one")
+    ap.add_argument("--out", default="data")
+    ap.add_argument("--wc", type=float, default=400.0, help="bone window center (HU)")
+    ap.add_argument("--ww", type=float, default=2000.0, help="bone window width (HU)")
     ap.add_argument("--format", default="webp", choices=["webp", "jpeg", "png"])
     ap.add_argument("--quality", type=int, default=90)
-    ap.add_argument("--simplify", type=float, default=0.4, help="RDP epsilon in pixels (0 = off)")
-    ap.add_argument("--no-images", action="store_true", help="skip slice images (contours+manifest only)")
+    ap.add_argument("--simplify", type=float, default=0.4, help="contour tolerance in voxels (0=off)")
+    ap.add_argument("--drop", default="External", help="comma list of structure names to exclude")
+    ap.add_argument("--crop-margin", type=float, default=15.0,
+                    help="mm margin kept around the non-air (> -1024 HU) region (<0 = no crop)")
+    ap.add_argument("--air", type=float, default=-1024.0, help="background HU sentinel")
+    ap.add_argument("--no-images", action="store_true")
     args = ap.parse_args()
+    drop = {s.strip().lower() for s in args.drop.split(",") if s.strip()}
 
-    cts, rt = find_series(args.dicom)
-    if not cts:
-        sys.exit("No CT slices found in " + args.dicom)
-    if rt is None:
-        print("WARNING: no RTSTRUCT found; contours will be empty", file=sys.stderr)
+    # ---- load + reorient volume to LPS voxel order (x=L+, y=P+, z=S+) ----
+    nii = nib.load(args.nifti)
+    data = nii.get_fdata().astype(np.float32)              # indexed [i, j, k]
+    affine = nii.affine
+    cur = nib.io_orientation(affine)
+    lps = nib.orientations.axcodes2ornt(("L", "P", "S"))
+    xf = nib.orientations.ornt_transform(cur, lps)
+    data = nib.orientations.apply_orientation(data, xf)
+    affine = affine @ nib.orientations.inv_ornt_aff(xf, nii.shape)
+    inv = np.linalg.inv(affine)                            # RAS mm -> voxel (x, y, z)
+    sx, sy, sz = (float(np.linalg.norm(affine[:3, c])) for c in range(3))
+    vol = np.ascontiguousarray(np.transpose(data, (2, 1, 0)))  # -> [z, y, x]
+    NZ, NY, NX = vol.shape
+    print(f"volume {NX}x{NY}x{NZ}  spacing {sx:.3f}/{sy:.3f}/{sz:.3f} mm")
 
-    slices_dir = os.path.join(args.out, "slices")
-    os.makedirs(slices_dir, exist_ok=True)
+    # ---- read contours, map DICOM patient (LPS mm) -> voxel (x, y, z) ----
+    rt = load_rtstruct(args.rtstruct)
+    roi_name = {r.ROINumber: r.ROIName for r in rt.StructureSetROISequence}
+    structures = []
+    struct_polys = []            # per struct: list of (z_slice, Nx2 xy float array)
+    for rc in rt.ROIContourSequence:
+        name = roi_name.get(rc.ReferencedROINumber, f"ROI{rc.ReferencedROINumber}")
+        if name.lower() in drop:
+            continue
+        color = [int(c) for c in rc.get("ROIDisplayColor", [255, 255, 0])]
+        polys = []
+        for c in rc.get("ContourSequence", []):
+            p = np.array(c.ContourData, float).reshape(-1, 3)
+            ras = np.column_stack([-p[:, 0], -p[:, 1], p[:, 2], np.ones(len(p))])  # LPS->RAS
+            v = (inv @ ras.T).T                                                    # -> voxel xyz
+            z = int(round(v[:, 2].mean()))
+            if z < 0 or z >= NZ:
+                continue
+            polys.append((z, v[:, :2]))
+        if polys:
+            structures.append({"name": name, "color": color})
+            struct_polys.append(polys)
+    print(f"kept {len(structures)} structures (dropped: {sorted(drop)})")
 
-    ref = cts[0][1]
-    rows, cols = int(ref.Rows), int(ref.Columns)
-    ps = [float(x) for x in ref.PixelSpacing]          # [row_spacing, col_spacing]
-    ipp0 = [float(x) for x in ref.ImagePositionPatient]
-    # z of every slice, in output order, for mapping contours -> slice index
-    zs = [float(ds.ImagePositionPatient[2]) for _, ds in cts]
+    # ---- crop to a margin around the non-air region ----
+    if args.crop_margin >= 0:
+        body = vol > (args.air + 0.5)
+        zz, yy, xx = np.where(body)
+        mz, my, mx = (int(np.ceil(args.crop_margin / s)) for s in (sz, sy, sx))
+        z0, z1 = max(0, zz.min() - mz), min(NZ, zz.max() + 1 + mz)
+        y0, y1 = max(0, yy.min() - my), min(NY, yy.max() + 1 + my)
+        x0, x1 = max(0, xx.min() - mx), min(NX, xx.max() + 1 + mx)
+        vol = np.ascontiguousarray(vol[z0:z1, y0:y1, x0:x1])
+        NZ, NY, NX = vol.shape
+        print(f"cropped to {NX}x{NY}x{NZ} (origin x{x0} y{y0} z{z0})")
+    else:
+        x0 = y0 = z0 = 0
+
+    # shift contours into the cropped grid
+    for polys in struct_polys:
+        for i, (z, xy) in enumerate(polys):
+            polys[i] = (z - z0, xy - np.array([x0, y0]))
+
+    # ---- axial display polylines (per cropped slice) ----
+    per_slice = [[] for _ in range(NZ)]
+    for s_idx, polys in enumerate(struct_polys):
+        for z, xy in polys:
+            if 0 <= z < NZ:
+                d = rdp(xy, args.simplify) if (args.simplify > 0 and len(xy) > 3) else xy
+                per_slice[z].append({"s": s_idx, "p": [round(float(v), 1) for v in d.reshape(-1)]})
+
+    # ---- coronal / sagittal contours via 3D masks (cropped grid) ----
+    coronal, sagittal = {}, {}
+    mask = np.zeros((NZ, NY, NX), np.uint8)
+    for s_idx, polys in enumerate(struct_polys):
+        mask.fill(0)
+        for z, xy in polys:
+            if 0 <= z < NZ:
+                pts = np.round(xy).astype(np.int32).reshape(-1, 1, 2)
+                cv2.fillPoly(mask[z], [pts], 1)
+        for y in np.where(mask.any(axis=(0, 2)))[0]:
+            for p in cross_contours(np.ascontiguousarray(mask[:, y, :]), args.simplify):
+                coronal.setdefault(str(int(y)), []).append({"s": s_idx, "p": p})
+        for x in np.where(mask.any(axis=(0, 1)))[0]:
+            for p in cross_contours(np.ascontiguousarray(mask[:, :, x]), args.simplify):
+                sagittal.setdefault(str(int(x)), []).append({"s": s_idx, "p": p})
+        print(f"  masked structure {s_idx + 1}/{len(struct_polys)}")
 
     # ---- images ----
     ext = {"webp": "webp", "jpeg": "jpg", "png": "png"}[args.format]
+    slices_dir = os.path.join(args.out, "slices")
+    os.makedirs(slices_dir, exist_ok=True)
     if not args.no_images:
         from PIL import Image
-        for i, (f, hdr) in enumerate(cts):
-            ds = pydicom.dcmread(f, force=True)
-            arr = ds.pixel_array.astype(np.float32)
-            slope = float(ds.get("RescaleSlope", 1))
-            inter = float(ds.get("RescaleIntercept", 0))
-            hu = arr * slope + inter
-            img = Image.fromarray(bone_window(hu, args.wc, args.ww), mode="L")
+        # clear any stale slices from a previous (differently-sized) run
+        for old in glob.glob(os.path.join(slices_dir, "*.*")):
+            os.remove(old)
+        gray = bone_window(vol, args.wc, args.ww)          # [z, y, x] uint8
+        for i in range(NZ):
+            img = Image.fromarray(gray[i], mode="L")
             path = os.path.join(slices_dir, f"{i:03d}.{ext}")
             if args.format == "png":
                 img.save(path, optimize=True)
             elif args.format == "webp":
                 img.save(path, quality=args.quality, method=6)
-            else:  # jpeg
+            else:
                 img.save(path, quality=args.quality)
             if i % 20 == 0:
-                print(f"  image {i+1}/{len(cts)}")
-        print(f"wrote {len(cts)} images to {slices_dir}")
+                print(f"  image {i + 1}/{NZ}")
+        print(f"wrote {NZ} images to {slices_dir}")
     else:
         print("skipping images (--no-images)")
 
-    # ---- contours (all three planes) ----
-    import cv2
-
-    nz = len(cts)
-    z_arr = np.array(zs)
-    z_tol = 1.5  # mm; a contour's z must land within this of a slice
-    sz = float(np.median(np.diff(z_arr))) if nz > 1 else 1.0
-
-    structures = []
-    per_slice = [[] for _ in cts]                 # axial: dense, one list per slice
-    # full-resolution axial polygons per structure, used to rasterize 3D masks
-    struct_polys = []                             # struct_polys[s] = list of (sliceIdx, Nx2 int array)
-
-    if rt is not None:
-        roi_name = {r.ROINumber: r.ROIName for r in rt.StructureSetROISequence}
-        for rc in rt.ROIContourSequence:
-            num = rc.ReferencedROINumber
-            color = [int(c) for c in rc.get("ROIDisplayColor", [255, 255, 0])]
-            s_idx = len(structures)
-            structures.append({"name": roi_name.get(num, f"ROI{num}"), "color": color})
-            polys = []
-            for c in rc.get("ContourSequence", []):
-                data = np.array(c.ContourData, dtype=np.float64).reshape(-1, 3)
-                z = data[:, 2].mean()
-                si = int(np.argmin(np.abs(z_arr - z)))
-                if abs(z_arr[si] - z) > z_tol:
-                    continue
-                # patient (mm) -> pixel (col=x, row=y); orientation assumed axial [1,0,0,0,1,0]
-                px = (data[:, 0] - ipp0[0]) / ps[1]
-                py = (data[:, 1] - ipp0[1]) / ps[0]
-                poly = np.column_stack([px, py])
-                polys.append((si, poly))
-                # axial display polyline (simplified, 1-decimal)
-                dpoly = rdp(poly, args.simplify) if (args.simplify > 0 and len(poly) > 3) else poly
-                per_slice[si].append({"s": s_idx, "p": [round(float(v), 1) for v in dpoly.reshape(-1)]})
-            struct_polys.append(polys)
-
-    # extract contours of a binary cross-section image -> list of flat int polylines
-    def cross_contours(img):
-        cs, _ = cv2.findContours(img, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
-        out = []
-        for cnt in cs:
-            if len(cnt) < 3:
-                continue
-            if args.simplify > 0:
-                cnt = cv2.approxPolyDP(cnt, args.simplify, True)
-            out.append([int(v) for v in cnt.reshape(-1)])
-        return out
-
-    # rasterize each structure into a 3D mask, then slice coronal (fixed y) & sagittal (fixed x)
-    coronal, sagittal = {}, {}                    # index(str) -> list of {"s","p"}
-    mask = np.zeros((nz, rows, cols), np.uint8)
-    for s_idx, polys in enumerate(struct_polys):
-        mask.fill(0)
-        for si, poly in polys:
-            pts = np.round(poly).astype(np.int32).reshape(-1, 1, 2)
-            cv2.fillPoly(mask[si], [pts], 1)
-        # coronal: plane y = const; cross-section is (z rows, x cols) -> points (x, z)
-        for y in np.where(mask.any(axis=(0, 2)))[0]:
-            cross = np.ascontiguousarray(mask[:, y, :])
-            for p in cross_contours(cross):
-                coronal.setdefault(str(int(y)), []).append({"s": s_idx, "p": p})
-        # sagittal: plane x = const; cross-section is (z rows, y cols) -> points (y, z)
-        for x in np.where(mask.any(axis=(0, 1)))[0]:
-            cross = np.ascontiguousarray(mask[:, :, x])
-            for p in cross_contours(cross):
-                sagittal.setdefault(str(int(x)), []).append({"s": s_idx, "p": p})
-        print(f"  masked structure {s_idx + 1}/{len(struct_polys)}")
-
     manifest = {
-        "nx": cols, "ny": rows, "nz": nz,           # volume dimensions (voxels)
-        "spacing": {"x": ps[1], "y": ps[0], "z": sz},  # mm per voxel
-        "imagePositionPatient": ipp0,
-        "sliceZ": [round(z, 3) for z in zs],
+        "nx": NX, "ny": NY, "nz": NZ,
+        "spacing": {"x": sx, "y": sy, "z": sz},
         "window": {"center": args.wc, "width": args.ww},
         "imageExt": ext,
         "structures": structures,
     }
-
     os.makedirs(args.out, exist_ok=True)
     with open(os.path.join(args.out, "manifest.json"), "w") as fh:
         json.dump(manifest, fh)
@@ -214,11 +226,10 @@ def main():
         json.dump({"axial": per_slice, "coronal": coronal, "sagittal": sagittal}, fh)
 
     def count(planes):
-        if isinstance(planes, dict):
-            planes = planes.values()
+        planes = planes.values() if isinstance(planes, dict) else planes
         return sum(len(p["p"]) // 2 for pl in planes for p in pl)
     print(f"wrote manifest.json ({len(structures)} structures) and contours.json "
-          f"(axial {count(per_slice)}, coronal {count(coronal)}, sagittal {count(sagittal)} pts) to {args.out}")
+          f"(axial {count(per_slice)}, coronal {count(coronal)}, sagittal {count(sagittal)} pts)")
 
 
 if __name__ == "__main__":

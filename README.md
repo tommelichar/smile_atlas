@@ -34,22 +34,28 @@ atlas_viewer/
 
 ## Regenerating the data
 
-Needs `pydicom`, `numpy`, `Pillow`. Point it at a folder containing the decompressed CT
-series + the RTSTRUCT (both can live in the same folder):
+Needs `nibabel`, `pydicom`, `numpy`, `opencv-python`, `Pillow`. Give it a NIfTI CT volume
+and a DICOM RTSTRUCT (a `.dcm` file, or a folder containing one):
 
 ```
-python3 preprocess.py --dicom /path/to/LD_Facial_Atlas --out data
+python3 preprocess.py --nifti test_image_2.nii.gz --rtstruct /path/to/LD_Facial_Atlas --out data
 ```
+
+The NIfTI is reoriented to LPS voxel order and the contours are mapped into it through the
+NIfTI affine, so any CT sharing the RTSTRUCT's frame of reference lines up automatically.
 
 Useful options:
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--wc` / `--ww` | `400` / `2000` | Bone window center / width (HU) baked into images |
+| `--drop` | `External` | comma list of structure names to exclude |
+| `--crop-margin` | `15` | mm of margin kept around the non-air (> −1024 HU) region; `-1` = no crop |
+| `--air` | `-1024` | background HU sentinel used for the crop |
+| `--wc` / `--ww` | `400` / `2000` | bone window center / width (HU) baked into images |
 | `--format` | `webp` | `webp`, `jpeg`, or `png` (png = lossless, larger) |
-| `--quality` | `90` | Lossy quality for webp/jpeg |
-| `--simplify` | `0.4` | Contour simplification tolerance in pixels (`0` = off) |
-| `--no-images` | off | Rebuild only manifest + contours (skip slice images) |
+| `--quality` | `90` | lossy quality for webp/jpeg |
+| `--simplify` | `0.4` | contour simplification tolerance in voxels (`0` = off) |
+| `--no-images` | off | rebuild only manifest + contours (skip slice images) |
 
 ## Viewing locally
 

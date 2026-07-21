@@ -1,12 +1,15 @@
 /* Static 3-plane CT atlas viewer.
-   Offline (preprocess.py) we baked: axial bone-windowed images + per-plane contour
-   polylines. At runtime we assemble the 3D volume once from the axial images, then
-   reslice coronal/sagittal on the fly (~80k-pixel copy per frame) and stroke the
-   precomputed contours for whichever plane. Rendering is on demand, so it's idle-cheap. */
+   Offline (preprocess.py) we produced: a gzipped Int16 HU volume + per-plane contour
+   polylines. At runtime we load the volume once, then reslice coronal/sagittal on the fly
+   and map HU -> gray through a window/level LUT while copying pixels. Window/level is
+   adjustable live (LUT rebuild is ~65k ops, render is ~2 ms), so dragging it and scrolling
+   both stay at 60 fps. Rendering is on demand, so it's idle-cheap. */
 
 const DATA = 'data/';
 let M, C;                 // manifest, contours
-let vol = null;           // Uint8Array volume, index (z*ny + y)*nx + x
+let vol = null;           // Int16Array HU volume, index (z*ny + y)*nx + x
+let lut = new Uint8Array(65536);  // HU(+32768) -> 8-bit gray for the current window
+let level = 400, width = 2000;    // window center / width (HU)
 let volReady = false;
 let nx, ny, nz, sx, sy, sz;
 let cx, cy, cz;           // current voxel (crosshair) position
@@ -53,48 +56,47 @@ async function main() {
     installPaneEvents(P);
   });
 
+  level = M.window.center; width = M.window.width;
   buildStructureList();
+  buildWindowControls();      // also builds the initial LUT
   installGlobalControls();
-  vol = new Uint8Array(nz * ny * nx);
   resizeAll();
-  await assembleVolume();     // fills vol, renders as it goes
+  await loadVolume();         // fetch + gunzip the HU volume, then render
 }
 
-/* ---------- assemble the volume from the axial images ----------
-   Slices are fetched+decoded in parallel (a pool of workers) rather than serially,
-   so the load cost is one batch of round-trips (~1 s over the network) instead of
-   120 of them in series (~10 s). The drawImage->getImageData->copy block has no
-   await inside it, so workers sharing one scratch canvas can't interleave. */
-async function assembleVolume() {
-  const ext = M.imageExt || 'webp';
-  const url = i => `${DATA}slices/${String(i).padStart(3, '0')}.${ext}`;
-  const scratch = document.createElement('canvas');
-  scratch.width = nx; scratch.height = ny;
-  const sctx = scratch.getContext('2d', { willReadFrequently: true });
-
-  let done = 0, next = 0;
-  const CONCURRENCY = Math.min(24, nz);
-  async function worker() {
-    while (next < nz) {
-      const i = next++;
-      try {
-        const res = await fetch(url(i));
-        const bmp = await createImageBitmap(await res.blob());
-        sctx.drawImage(bmp, 0, 0);
-        bmp.close();
-        const d = sctx.getImageData(0, 0, nx, ny).data;
-        const base = i * ny * nx;
-        for (let p = 0; p < ny * nx; p++) vol[base + p] = d[p * 4];
-      } catch (_) { /* missing slice -> stays 0 */ }
-      done++;
-      barEl.style.width = (100 * done / nz) + '%';
-      if (i === cz) drawPane(PANES.axial);
-    }
+/* ---------- load the HU volume (one gzipped file) ---------- */
+async function loadVolume() {
+  const res = await fetch(DATA + M.volume);
+  const total = +res.headers.get('content-length') || 0;
+  const reader = res.body.getReader();
+  const chunks = []; let got = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value); got += value.length;
+    if (total) barEl.style.width = (100 * got / total) + '%';
   }
-  await Promise.all(Array.from({ length: CONCURRENCY }, worker));
+  let bytes = new Uint8Array(got), off = 0;
+  for (const c of chunks) { bytes.set(c, off); off += c.length; }
+  // gunzip if the bytes still carry the gzip magic (some hosts auto-decode .gz, some don't)
+  if (bytes[0] === 0x1f && bytes[1] === 0x8b && typeof DecompressionStream !== 'undefined') {
+    const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+    vol = new Int16Array(await new Response(stream).arrayBuffer());
+  } else {
+    vol = new Int16Array(bytes.buffer, bytes.byteOffset, bytes.byteLength >> 1);
+  }
   volReady = true;
   boot.style.display = 'none';
   renderAll();
+}
+
+/* ---------- window/level lookup table: HU(+32768) -> 0..255 ---------- */
+function buildLUT() {
+  const w = Math.max(1, width), lo = level - w / 2, scale = 255 / w;
+  for (let hv = -32768; hv < 32768; hv++) {
+    const v = (hv - lo) * scale;
+    lut[hv + 32768] = v <= 0 ? 0 : v >= 255 ? 255 : v;
+  }
 }
 
 /* ---------- reslice one plane into its offscreen buffer ---------- */
@@ -106,16 +108,16 @@ function reslice(P) {
 
   if (P.key === 'axial') {
     const base = cz * ny * nx;
-    for (let p = 0; p < w * h; p++) { const v = vol[base + p], o = p * 4; d[o] = d[o+1] = d[o+2] = v; d[o+3] = 255; }
+    for (let p = 0; p < w * h; p++) { const v = lut[vol[base + p] + 32768], o = p * 4; d[o] = d[o+1] = d[o+2] = v; d[o+3] = 255; }
   } else if (P.key === 'coronal') {          // fixed y = cy; rows = z (flipped), cols = x
     for (let r = 0; r < h; r++) {
       const z = nz - 1 - r, rb = (z * ny + cy) * nx;
-      for (let x = 0; x < w; x++) { const v = vol[rb + x], o = (r * w + x) * 4; d[o] = d[o+1] = d[o+2] = v; d[o+3] = 255; }
+      for (let x = 0; x < w; x++) { const v = lut[vol[rb + x] + 32768], o = (r * w + x) * 4; d[o] = d[o+1] = d[o+2] = v; d[o+3] = 255; }
     }
   } else {                                    // sagittal: fixed x = cx; rows = z (flipped), cols = y
     for (let r = 0; r < h; r++) {
       const z = nz - 1 - r;
-      for (let y = 0; y < w; y++) { const v = vol[(z * ny + y) * nx + cx], o = (r * w + y) * 4; d[o] = d[o+1] = d[o+2] = v; d[o+3] = 255; }
+      for (let y = 0; y < w; y++) { const v = lut[vol[(z * ny + y) * nx + cx] + 32768], o = (r * w + y) * 4; d[o] = d[o+1] = d[o+2] = v; d[o+3] = 255; }
     }
   }
   P.offctx.putImageData(P.img, 0, 0);
@@ -136,8 +138,7 @@ function drawPane(P) {
   ctx.fillStyle = '#000';
   ctx.fillRect(0, 0, f.cw, f.ch);
 
-  const ready = volReady || P.key === 'axial';
-  if (ready) {
+  if (volReady) {
     reslice(P);
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'high';
@@ -164,7 +165,7 @@ function drawPane(P) {
     }
   }
 
-  if (showCross && ready) drawCrosshair(P, f);
+  if (showCross && volReady) drawCrosshair(P, f);
   P.tag.textContent = `${P.key[0].toUpperCase()}${P.key.slice(1)}  ${fixedIndex(P) + 1}/${depthOf(P)}`;
 }
 
@@ -193,17 +194,20 @@ function drawCrosshair(P, f) {
 
 function renderAll() { for (const k in PANES) drawPane(PANES[k]); }
 
-/* ---------- interaction ---------- */
+/* ---------- interaction ----------
+   left-drag  = move the crosshair (re-centres the other two panes)
+   right-drag = window/level  (horizontal = width, vertical = level)
+   wheel      = step through this pane's plane                          */
 function installPaneEvents(P) {
   const cv = P.canvas;
   cv.addEventListener('pointerenter', () => { hovered = P.key; });
+  cv.addEventListener('contextmenu', e => e.preventDefault());
 
   cv.addEventListener('wheel', e => {
     e.preventDefault();
     scrollPane(P, e.deltaY > 0 ? 1 : -1);
   }, { passive: false });
 
-  let dragging = false;
   const pick = e => {
     const rect = cv.getBoundingClientRect();
     const f = fitOf(P);
@@ -213,9 +217,69 @@ function installPaneEvents(P) {
     const b = Math.round(P.flipZ ? (nz - 1 - rrow) : rrow);  // vertical voxel (z or y)
     setCrosshair(P, a, b);
   };
-  cv.addEventListener('pointerdown', e => { dragging = true; cv.setPointerCapture(e.pointerId); pick(e); });
-  cv.addEventListener('pointermove', e => { if (dragging) pick(e); });
-  cv.addEventListener('pointerup', () => { dragging = false; });
+  let mode = null, sxc = 0, syc = 0, w0 = 0, l0 = 0;
+  cv.addEventListener('pointerdown', e => {
+    cv.setPointerCapture(e.pointerId);
+    if (e.button === 2) { mode = 'window'; sxc = e.clientX; syc = e.clientY; w0 = width; l0 = level; }
+    else { mode = 'crosshair'; pick(e); }
+    e.preventDefault();
+  });
+  cv.addEventListener('pointermove', e => {
+    if (mode === 'crosshair') pick(e);
+    else if (mode === 'window') {
+      width = Math.max(1, Math.round(w0 + (e.clientX - sxc) * 4));
+      level = Math.round(l0 - (e.clientY - syc) * 3);
+      applyWindow();
+    }
+  });
+  cv.addEventListener('pointerup', () => { mode = null; });
+}
+
+/* ---------- window/level controls ---------- */
+function buildWindowControls() {
+  const st = document.createElement('style');
+  st.textContent = `
+    #window { padding:10px 14px; border-top:1px solid var(--line); }
+    #window .wl-head { display:flex; justify-content:space-between; font-size:12px; margin-bottom:6px; }
+    #window .wl-head span { color:var(--muted); font-variant-numeric:tabular-nums; }
+    #window label.wl { display:grid; grid-template-columns:14px 1fr; align-items:center; gap:8px; font-size:12px; margin:3px 0; }
+    #window input[type=range] { width:100%; accent-color:#2f81f7; cursor:pointer; }
+    #window .wl-presets { display:flex; gap:6px; margin-top:8px; }
+    #window .wl-presets button { flex:1; background:#b4cced; color:var(--text); border:1px solid var(--line);
+                                 border-radius:6px; padding:5px 4px; font-size:12px; cursor:pointer; }
+    #window .wl-presets button:hover { background:#7d93af; }`;
+  document.head.appendChild(st);
+
+  const box = document.createElement('div');
+  box.id = 'window';
+  box.innerHTML =
+    `<div class="wl-head">Window / Level<span id="wlReadout"></span></div>
+     <label class="wl">L<input id="levelSlider" type="range" min="${M.hu.min}" max="${M.hu.max}" value="${level}"></label>
+     <label class="wl">W<input id="widthSlider" type="range" min="1" max="${M.hu.max - M.hu.min}" value="${width}"></label>
+     <div class="wl-presets">
+       <button data-c="400" data-w="2000">Bone</button>
+       <button data-c="40" data-w="400">Soft</button>
+       <button data-c="40" data-w="80">Brain</button>
+     </div>`;
+  const side = document.getElementById('side');
+  side.insertBefore(box, side.querySelector('footer'));
+
+  box.querySelector('#levelSlider').addEventListener('input', e => { level = +e.target.value; applyWindow(); });
+  box.querySelector('#widthSlider').addEventListener('input', e => { width = Math.max(1, +e.target.value); applyWindow(); });
+  box.querySelectorAll('.wl-presets button').forEach(b =>
+    b.addEventListener('click', () => { level = +b.dataset.c; width = +b.dataset.w; applyWindow(); }));
+  applyWindow(false);
+}
+
+// recompute the LUT, sync the UI, and redraw
+function applyWindow(render = true) {
+  buildLUT();
+  const ls = document.getElementById('levelSlider'), ws = document.getElementById('widthSlider');
+  if (ls) ls.value = level;
+  if (ws) ws.value = width;
+  const ro = document.getElementById('wlReadout');
+  if (ro) ro.textContent = `L ${Math.round(level)} · W ${Math.round(width)}`;
+  if (render && volReady) renderAll();
 }
 
 function clamp(v, hi) { return v < 0 ? 0 : v > hi ? hi : v; }

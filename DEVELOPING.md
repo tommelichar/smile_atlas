@@ -9,17 +9,17 @@ individual structures on/off. Hosts on GitHub Pages with no server and no runtim
 All the heavy lifting is done **once, offline** by `preprocess.py`, so the browser never
 parses a DICOM. At runtime the page:
 
-- fetches the axial images once and assembles them into a 3D volume in memory,
-- reslices the coronal / sagittal planes on the fly (an ~80k-pixel copy per frame), and
+- fetches one gzipped Int16 **HU volume** (~1.9 MB) and gunzips it into memory,
+- reslices the coronal / sagittal planes on the fly (an ~80k-pixel copy per frame), mapping
+  HU → gray through an adjustable **window/level** lookup table as it copies, and
 - strokes precomputed contour polylines for the enabled structures on each plane.
 
-A full 3-pane redraw is ~2 ms, and rendering is on demand (no animation loop), so it's
-idle-cheap and scrolling stays pinned to the display refresh rate.
+A full 3-pane redraw (LUT rebuild included) is ~0.5 ms, and rendering is on demand (no
+animation loop), so scrolling and dragging window/level both stay pinned to the refresh rate.
 
-Because the volume is rebuilt from the axial images, the download stays tiny (~1 MB of
-images) — there are no separate coronal/sagittal image sets. The obliques are cut from the
-lossy WebP volume, so they carry the same mild compression; switch `--format png` if you
-want them lossless (larger download).
+Storing raw HU (not a baked 8-bit window) is what makes window/level adjustable. The volume
+is lossless, so the coronal/sagittal reslices are pixel-crisp — there are no separate oblique
+image sets, and no lossy compression anywhere.
 
 ```
 atlas_viewer/
@@ -27,9 +27,9 @@ atlas_viewer/
   viewer.js         vanilla JS + Canvas viewer (no framework)
   preprocess.py     offline build step (NOT served / not needed at runtime)
   data/
-    manifest.json   volume geometry (nx/ny/nz + mm spacing), window, structures
+    manifest.json   geometry (nx/ny/nz + mm spacing), default window, HU range, structures
     contours.json   contour polylines per plane: { axial:[...], coronal:{}, sagittal:{} }
-    slices/NNN.webp bone-windowed 8-bit axial grayscale, one per slice
+    volume.i16.gz   gzipped raw Int16 HU volume ([z,y,x], little-endian)
 ```
 
 ## Regenerating the data
@@ -53,11 +53,8 @@ Useful options:
 | `--floor-mm` | `25` | inferior crop: mm kept below the base of the mandible (keeps shoulders out) |
 | `--floor-match` | `mandible` | substring of the structure name whose lowest slice sets the floor |
 | `--air` | `-1024` | background HU sentinel used for the crop |
-| `--wc` / `--ww` | `400` / `2000` | bone window center / width (HU) baked into images |
-| `--format` | `webp` | `webp`, `jpeg`, or `png` (png = lossless, larger) |
-| `--quality` | `90` | lossy quality for webp/jpeg |
+| `--wc` / `--ww` | `400` / `2000` | **default** window center / width (HU); adjustable live in the viewer |
 | `--simplify` | `0.4` | contour simplification tolerance in voxels (`0` = off) |
-| `--no-images` | off | rebuild only manifest + contours (skip slice images) |
 
 ## Viewing locally
 
@@ -82,7 +79,9 @@ The `atlas_viewer/` folder **is** the site — nothing to build.
 
 - **Scroll wheel over a pane** — move through that plane (axial/coronal/sagittal independently)
 - **↑↓ / ←→ arrows** — move through whichever pane the cursor is over
-- **Click / drag on a pane** — re-center the crosshair; the other two panes jump to that point
+- **Left-click / drag on a pane** — re-center the crosshair; the other two panes jump to that point
+- **Right-drag on a pane** — window/level (horizontal = width, vertical = level)
+- **Window/Level sliders + Bone/Soft/Brain presets** — in the sidebar (default is the bone window)
 - **Checkboxes** — show/hide individual structures; **All** / **None** buttons
 - **Crosshairs** — toggle the linking crosshair lines
 - **Shade interiors** — fill contours with translucent color instead of outline only

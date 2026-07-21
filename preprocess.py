@@ -3,9 +3,9 @@
 Offline preprocessor for the static CT atlas viewer.
 
 Reads a NIfTI CT volume + a DICOM RTSTRUCT (contours), and produces:
-  data/manifest.json   - volume geometry (nx/ny/nz + mm spacing), window, structure list
+  data/manifest.json   - volume geometry (nx/ny/nz + mm spacing), default window, structures
   data/contours.json   - contour polylines per plane { axial:[...], coronal:{}, sagittal:{} }
-  data/slices/NNN.webp - one bone-windowed 8-bit axial image per (cropped) slice
+  data/volume.i16.gz   - gzipped raw Int16 HU volume ([z,y,x]); windowed live in the browser
 
 Everything the browser needs is static after this runs. Nothing here happens at
 runtime -- this is the "cache/compute beforehand" step.
@@ -23,6 +23,7 @@ Bone window defaults: center 400, width 2000 (good for facial bone).
 
 import argparse
 import glob
+import gzip
 import json
 import os
 import sys
@@ -42,15 +43,6 @@ def load_rtstruct(path):
                 return pydicom.dcmread(f, force=True)
         sys.exit("No RTSTRUCT found in " + path)
     return pydicom.dcmread(path, force=True)
-
-
-def bone_window(hu, center, width):
-    """Map HU array -> uint8 using a linear window."""
-    lo = center - width / 2.0
-    hi = center + width / 2.0
-    out = (hu - lo) / (hi - lo)
-    np.clip(out, 0.0, 1.0, out=out)
-    return (out * 255.0 + 0.5).astype(np.uint8)
 
 
 def rdp(points, eps):
@@ -91,10 +83,8 @@ def main():
     ap.add_argument("--nifti", required=True, help="CT volume (.nii/.nii.gz)")
     ap.add_argument("--rtstruct", required=True, help="RTSTRUCT .dcm or folder containing one")
     ap.add_argument("--out", default="data")
-    ap.add_argument("--wc", type=float, default=400.0, help="bone window center (HU)")
-    ap.add_argument("--ww", type=float, default=2000.0, help="bone window width (HU)")
-    ap.add_argument("--format", default="webp", choices=["webp", "jpeg", "png"])
-    ap.add_argument("--quality", type=int, default=90)
+    ap.add_argument("--wc", type=float, default=400.0, help="default window center (HU); adjustable in viewer")
+    ap.add_argument("--ww", type=float, default=2000.0, help="default window width (HU); adjustable in viewer")
     ap.add_argument("--simplify", type=float, default=0.4, help="contour tolerance in voxels (0=off)")
     ap.add_argument("--drop", default="External,Lower face,Mid-face,Skull_base,Dentition",
                     help="comma list of structure names to exclude")
@@ -105,7 +95,6 @@ def main():
     ap.add_argument("--floor-match", default="mandible",
                     help="substring of the structure name whose lowest slice sets the floor")
     ap.add_argument("--air", type=float, default=-1024.0, help="background HU sentinel")
-    ap.add_argument("--no-images", action="store_true")
     args = ap.parse_args()
     drop = {s.strip().lower() for s in args.drop.split(",") if s.strip()}
 
@@ -205,39 +194,28 @@ def main():
                 sagittal.setdefault(str(int(x)), []).append({"s": s_idx, "p": p})
         print(f"  masked structure {s_idx + 1}/{len(struct_polys)}")
 
-    # ---- images ----
-    ext = {"webp": "webp", "jpeg": "jpg", "png": "png"}[args.format]
-    slices_dir = os.path.join(args.out, "slices")
-    os.makedirs(slices_dir, exist_ok=True)
-    if not args.no_images:
-        from PIL import Image
-        # clear any stale slices from a previous (differently-sized) run
-        for old in glob.glob(os.path.join(slices_dir, "*.*")):
-            os.remove(old)
-        gray = bone_window(vol, args.wc, args.ww)          # [z, y, x] uint8
-        for i in range(NZ):
-            img = Image.fromarray(gray[i], mode="L")
-            path = os.path.join(slices_dir, f"{i:03d}.{ext}")
-            if args.format == "png":
-                img.save(path, optimize=True)
-            elif args.format == "webp":
-                img.save(path, quality=args.quality, method=6)
-            else:
-                img.save(path, quality=args.quality)
-            if i % 20 == 0:
-                print(f"  image {i + 1}/{NZ}")
-        print(f"wrote {NZ} images to {slices_dir}")
-    else:
-        print("skipping images (--no-images)")
+    # ---- raw HU volume (gzipped Int16, C-order [z, y, x]) for in-browser windowing ----
+    os.makedirs(args.out, exist_ok=True)
+    # drop a stale baked-image folder from older builds, if present
+    old_slices = os.path.join(args.out, "slices")
+    if os.path.isdir(old_slices):
+        for f in glob.glob(os.path.join(old_slices, "*.*")):
+            os.remove(f)
+        os.rmdir(old_slices)
+    vol_i16 = np.ascontiguousarray(np.clip(vol, -32768, 32767).astype("<i2"))  # little-endian int16
+    with gzip.open(os.path.join(args.out, "volume.i16.gz"), "wb", compresslevel=6) as fh:
+        fh.write(vol_i16.tobytes())
+    hu_min, hu_max = int(vol_i16.min()), int(vol_i16.max())
+    print(f"wrote volume.i16.gz ({vol_i16.nbytes/1e6:.1f} MB raw, HU {hu_min}..{hu_max})")
 
     manifest = {
         "nx": NX, "ny": NY, "nz": NZ,
         "spacing": {"x": sx, "y": sy, "z": sz},
-        "window": {"center": args.wc, "width": args.ww},
-        "imageExt": ext,
+        "window": {"center": args.wc, "width": args.ww},   # default level/width
+        "hu": {"min": hu_min, "max": hu_max},
+        "volume": "volume.i16.gz",
         "structures": structures,
     }
-    os.makedirs(args.out, exist_ok=True)
     with open(os.path.join(args.out, "manifest.json"), "w") as fh:
         json.dump(manifest, fh)
     with open(os.path.join(args.out, "contours.json"), "w") as fh:

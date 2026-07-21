@@ -48,7 +48,7 @@ Useful options:
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--drop` | `External` | comma list of structure names to exclude |
+| `--drop` | `External, Lower face, Mid-face, Skull_base, Dentition` | comma list of structure names to exclude (unions + dropped ROIs) |
 | `--crop-margin` | `15` | mm margin kept around the non-air (> −1024 HU) region, top/sides; `-1` = no crop |
 | `--floor-mm` | `25` | inferior crop: mm kept below the base of the mandible (keeps shoulders out) |
 | `--floor-match` | `mandible` | substring of the structure name whose lowest slice sets the floor |

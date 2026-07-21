@@ -96,7 +96,8 @@ def main():
     ap.add_argument("--format", default="webp", choices=["webp", "jpeg", "png"])
     ap.add_argument("--quality", type=int, default=90)
     ap.add_argument("--simplify", type=float, default=0.4, help="contour tolerance in voxels (0=off)")
-    ap.add_argument("--drop", default="External", help="comma list of structure names to exclude")
+    ap.add_argument("--drop", default="External,Lower face,Mid-face,Skull_base,Dentition",
+                    help="comma list of structure names to exclude")
     ap.add_argument("--crop-margin", type=float, default=15.0,
                     help="mm margin kept around the non-air (> -1024 HU) region, top/sides (<0 = no crop)")
     ap.add_argument("--floor-mm", type=float, default=25.0,

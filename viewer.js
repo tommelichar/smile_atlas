@@ -60,34 +60,38 @@ async function main() {
   await assembleVolume();     // fills vol, renders as it goes
 }
 
-/* ---------- assemble the volume from the axial images ---------- */
+/* ---------- assemble the volume from the axial images ----------
+   Slices are fetched+decoded in parallel (a pool of workers) rather than serially,
+   so the load cost is one batch of round-trips (~1 s over the network) instead of
+   120 of them in series (~10 s). The drawImage->getImageData->copy block has no
+   await inside it, so workers sharing one scratch canvas can't interleave. */
 async function assembleVolume() {
   const ext = M.imageExt || 'webp';
+  const url = i => `${DATA}slices/${String(i).padStart(3, '0')}.${ext}`;
   const scratch = document.createElement('canvas');
   scratch.width = nx; scratch.height = ny;
   const sctx = scratch.getContext('2d', { willReadFrequently: true });
 
-  // load center-out so the axial view fills in around the starting slice first
-  const order = [];
-  for (let d = 0; d < nz; d++) {
-    if (cz - d >= 0) order.push(cz - d);
-    if (d > 0 && cz + d < nz) order.push(cz + d);
+  let done = 0, next = 0;
+  const CONCURRENCY = Math.min(24, nz);
+  async function worker() {
+    while (next < nz) {
+      const i = next++;
+      try {
+        const res = await fetch(url(i));
+        const bmp = await createImageBitmap(await res.blob());
+        sctx.drawImage(bmp, 0, 0);
+        bmp.close();
+        const d = sctx.getImageData(0, 0, nx, ny).data;
+        const base = i * ny * nx;
+        for (let p = 0; p < ny * nx; p++) vol[base + p] = d[p * 4];
+      } catch (_) { /* missing slice -> stays 0 */ }
+      done++;
+      barEl.style.width = (100 * done / nz) + '%';
+      if (i === cz) drawPane(PANES.axial);
+    }
   }
-  const url = i => `${DATA}slices/${String(i).padStart(3, '0')}.${ext}`;
-  let nextBlob = fetch(url(order[0])).then(r => r.blob());
-
-  for (let k = 0; k < order.length; k++) {
-    const blob = await nextBlob;
-    if (k + 1 < order.length) nextBlob = fetch(url(order[k + 1])).then(r => r.blob());
-    const bmp = await createImageBitmap(blob);
-    sctx.drawImage(bmp, 0, 0);
-    bmp.close();
-    const d = sctx.getImageData(0, 0, nx, ny).data;
-    const i = order[k], base = i * ny * nx;
-    for (let p = 0; p < ny * nx; p++) vol[base + p] = d[p * 4];
-    barEl.style.width = (100 * (k + 1) / order.length) + '%';
-    if (i === cz) drawPane(PANES.axial);
-  }
+  await Promise.all(Array.from({ length: CONCURRENCY }, worker));
   volReady = true;
   boot.style.display = 'none';
   renderAll();

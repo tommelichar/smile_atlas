@@ -34,25 +34,30 @@ atlas_viewer/
 
 ## Regenerating the data
 
-Needs `nibabel`, `pydicom`, `numpy`, `opencv-python`, `Pillow`. Give it a NIfTI CT volume
+Needs `nibabel`, `pydicom`, `numpy`, `opencv-python`, `scipy`. Give it a NIfTI CT volume
 and a DICOM RTSTRUCT (a `.dcm` file, or a folder containing one):
 
 ```
-python3 preprocess.py --nifti test_image_2.nii.gz --rtstruct /path/to/LD_Facial_Atlas --out data
+python3 preprocess.py --nifti data/shell_composite_d15mm.nii --rtstruct /path/to/LD_Facial_Atlas --out data
 ```
 
 The NIfTI is reoriented to LPS voxel order and the contours are mapped into it through the
 NIfTI affine, so any CT sharing the RTSTRUCT's frame of reference lines up automatically.
+The crop's x/y box comes from the **largest connected bone component** (the skull), which
+gives the whole head while ignoring stray bone-valued material — e.g. an anonymisation
+"shell" silhouette or detached spine — that a plain HU threshold would otherwise sweep in.
+Air / shell / background (< −800 HU) is unified to −1024 before saving so the volume gzips
+well (no in-window change).
 
 Useful options:
 
 | Option | Default | Meaning |
 |---|---|---|
 | `--drop` | `External, Lower face, Mid-face, Skull_base, Dentition` | comma list of structure names to exclude (unions + dropped ROIs) |
-| `--crop-margin` | `15` | mm margin kept around the non-air (> −1024 HU) region, top/sides; `-1` = no crop |
+| `--crop-thr` | `150` | HU threshold for skull bone; the largest connected component sets the crop box |
+| `--crop-margin` | `15` | mm margin padded around the skull box (top/sides); `-1` = no crop |
 | `--floor-mm` | `25` | inferior crop: mm kept below the base of the mandible (keeps shoulders out) |
 | `--floor-match` | `mandible` | substring of the structure name whose lowest slice sets the floor |
-| `--air` | `-1024` | background HU sentinel used for the crop |
 | `--wc` / `--ww` | `400` / `2000` | **default** window center / width (HU); adjustable live in the viewer |
 | `--simplify` | `0.4` | contour simplification tolerance in voxels (`0` = off) |
 
@@ -79,12 +84,11 @@ The `atlas_viewer/` folder **is** the site — nothing to build.
 
 - **Scroll wheel over a pane** — move through that plane (axial/coronal/sagittal independently)
 - **↑↓ / ←→ arrows** — move through whichever pane the cursor is over
-- **Left-click / drag on a pane** — re-center the crosshair; the other two panes jump to that point
+- **Left-click / drag on a pane** — re-center the crosshair (shown only while the button is held); the other two panes jump to that point
 - **Right-drag on a pane** — window/level (horizontal = width, vertical = level)
+- **Ctrl-drag (or Ctrl-scroll / pinch)** — zoom the pane, pivoting on the cursor
 - **Window/Level sliders + Bone/Soft/Brain presets** — in the sidebar (default is the bone window)
 - **Checkboxes** — show/hide individual structures; **All** / **None** buttons
-- **Crosshairs** — toggle the linking crosshair lines
-- **Shade interiors** — fill contours with translucent color instead of outline only
 
 The layout targets a ~3:2 window (axial ends up square); other window shapes just letterbox
 each pane. To flip scroll direction, change the `e.deltaY > 0 ? 1 : -1` line in `viewer.js`.

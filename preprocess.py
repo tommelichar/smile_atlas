@@ -94,7 +94,8 @@ def main():
                     help="inferior crop: mm kept below the base of the mandible")
     ap.add_argument("--floor-match", default="mandible",
                     help="substring of the structure name whose lowest slice sets the floor")
-    ap.add_argument("--air", type=float, default=-1024.0, help="background HU sentinel")
+    ap.add_argument("--crop-thr", type=float, default=150.0,
+                    help="HU threshold for skull bone; the largest connected component sets the crop box")
     args = ap.parse_args()
     drop = {s.strip().lower() for s in args.drop.split(",") if s.strip()}
 
@@ -138,20 +139,30 @@ def main():
     print(f"kept {len(structures)} structures (dropped: {sorted(drop)})")
 
     # ---- crop ----
-    # Inferior (bottom) limit is a fixed distance below the mandible, so the wide shoulders
-    # don't blow up the box; top/anterior/posterior/lateral use the 15 mm threshold margin.
+    # The x/y box is set by the largest connected bone component (the skull). That gives the
+    # whole head while ignoring stray bone-valued material -- e.g. an anonymisation "shell"
+    # silhouette or detached spine -- that a plain HU threshold would sweep in. The inferior
+    # limit is a fixed distance below the mandible (keeps shoulders out); a margin pads sides.
     if args.crop_margin >= 0:
-        body = vol > (args.air + 0.5)
+        mask = vol > args.crop_thr
+        try:
+            from scipy import ndimage
+            lab, n = ndimage.label(mask)
+            if n > 1:
+                counts = np.bincount(lab.ravel()); counts[0] = 0
+                mask = lab == int(counts.argmax())   # keep the skull, drop stray components
+        except Exception as e:
+            print(f"  (scipy unavailable; using raw threshold: {e})", file=sys.stderr)
         mand_z = [z for s, polys in zip(structures, struct_polys)
                   if args.floor_match.lower() in s["name"].lower()
                   for (z, _) in polys]
         if mand_z:
             z_floor = max(0, min(mand_z) - int(np.ceil(args.floor_mm / sz)))
-            body[:z_floor] = False              # exclude everything below when sizing the box
+            mask[:z_floor] = False               # exclude everything below when sizing the box
         else:
             z_floor = None
             print(f"  (no structure matching '{args.floor_match}'; using threshold for the floor)")
-        zz, yy, xx = np.where(body)
+        zz, yy, xx = np.where(mask)
         mtop, my, mx = (int(np.ceil(args.crop_margin / s)) for s in (sz, sy, sx))
         z0 = z_floor if z_floor is not None else max(0, zz.min() - mtop)
         z1 = min(NZ, zz.max() + 1 + mtop)
@@ -202,6 +213,7 @@ def main():
         for f in glob.glob(os.path.join(old_slices, "*.*")):
             os.remove(f)
         os.rmdir(old_slices)
+    vol[vol < -800] = -1024   # unify air / anonymisation-shell / background: gzips far better, no in-window change
     vol_i16 = np.ascontiguousarray(np.clip(vol, -32768, 32767).astype("<i2"))  # little-endian int16
     with gzip.open(os.path.join(args.out, "volume.i16.gz"), "wb", compresslevel=6) as fh:
         fh.write(vol_i16.tobytes())

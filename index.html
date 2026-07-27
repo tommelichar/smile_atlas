@@ -5,16 +5,30 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>CT Atlas</title>
 <style>
-  :root { --bg:#ffffff; --panel:#ffffff; --line:#30363d; --text:#000000; --muted:#8b949e; }
+  :root { --bg:#ffffff; --panel:#ffffff; --line:#000000; --text:#000000; --muted:#8b949e; }
   * { box-sizing:border-box; }
   html,body { margin:0; height:100%; background:var(--bg); color:var(--text);
               font:14px/1.4 -apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif; }
-  #app { display:flex; height:100vh; overflow:hidden; }
+  body { display:flex; flex-direction:column; }
+  #app { display:flex; flex:1; min-height:0; overflow:hidden; }
+
+  /* logo banner */
+  #banner { flex:0 0 auto; display:flex; align-items:center; justify-content:center; gap:26px;
+            padding:6px 12px; background:var(--panel); border-top:1px solid var(--line); }
+  #banner img { height:28px; width:auto; display:block; }
+
+  /* patient-orientation labels on the panes */
+  .ori { position:absolute; color:#fff; font-size:11px; font-weight:600;
+         text-shadow:0 1px 2px #000; pointer-events:none; opacity:.9; }
+  .ori.t { top:4px;    left:50%; transform:translateX(-50%); }
+  .ori.b { bottom:4px; left:50%; transform:translateX(-50%); }
+  .ori.l { left:5px;   top:50%;  transform:translateY(-50%); }
+  .ori.r { right:5px;  top:50%;  transform:translateY(-50%); }
 
   /* 3-wide x 2-high grid: axial 2x2 left, coronal + sagittal 1x1 stacked right */
-  #stage { flex:1; min-width:0; padding:6px; }
+  #stage { flex:1; min-width:0; padding:6px; background:#000; }
   #panes { display:grid; width:100%; height:100%; gap:6px;
-           grid-template-columns:2fr 1fr; grid-template-rows:1fr 1fr; }
+           grid-template-columns:2.1fr 1fr; grid-template-rows:1fr 1fr; }
   .pane { position:relative; background:#000; border:1px solid var(--line);
           border-radius:6px; overflow:hidden; }
   .pane.axial    { grid-column:1; grid-row:1 / span 2; cursor:crosshair; }
@@ -29,53 +43,52 @@
   #bar { width:200px; height:3px; background:var(--line); border-radius:2px; overflow:hidden; }
   #bar > i { display:block; height:100%; width:0; background:#2f81f7; transition:width .1s; }
 
-  /* sidebar */
-  #side { width:230px; flex:0 0 230px; background:var(--panel); border-left:1px solid var(--line);
+  /* controls: seamless black column on the LEFT, white text (blends with the panes) */
+  #side { order:-1; width:210px; flex:0 0 210px; background:#000; color:#fff; border:none;
           display:flex; flex-direction:column; }
-  #side header { padding:12px 14px; border-bottom:1px solid var(--line); }
+  #side header { padding:12px 14px; }
   #side h1 { margin:0; font-size:14px; font-weight:600; }
-  #side header p { margin:4px 0 0; color:var(--muted); font-size:12px; }
-  #tools { padding:10px 14px; border-bottom:1px solid var(--line); display:flex; gap:8px; flex-wrap:wrap; }
-  #tools button { flex:1; background:#b4cced; color:var(--text); border:1px solid var(--line);
-                  border-radius:6px; padding:6px 8px; font-size:12px; cursor:pointer; }
-  #tools button:hover { background:#7d93af; }
+  #side header p { margin:4px 0 0; color:#8b949e; font-size:12px; }
   #list { flex:1; overflow-y:auto; padding:6px 8px; scrollbar-width:thin; }
   .row { display:flex; align-items:center; gap:8px; padding:5px 6px; border-radius:6px; cursor:pointer; }
-  .row:hover { background:#deedff; }
-  .row input { margin:0; cursor:pointer; }
   .sw { width:12px; height:12px; border-radius:3px; flex:0 0 12px; box-shadow:0 0 0 1px #0006 inset; }
   .row span { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-  .row.off span, .row.off .sw { opacity:.4; }
-  #side footer { padding:10px 14px; border-top:1px solid var(--line); color:var(--muted); font-size:11px; }
-  label.opt { display:flex; align-items:center; gap:6px; color:var(--text); font-size:12px; margin-bottom:6px; }
+  .row .name { color:#fff; }            /* visible */
+  .row.off .name { color:#666; }        /* hidden  */
+  .row:hover .name { color:#bbb; }      /* hover (wins over the two above) */
+  .row.off .sw { opacity:.4; }
+  .row.hi { box-shadow: inset 0 0 0 1px #888; }   /* highlighted (hovering its contour) */
+  #side footer { padding:10px 14px; color:#8b949e; font-size:11px; }
+  label.opt { display:flex; align-items:center; gap:6px; color:#fff; font-size:12px; margin-bottom:6px; }
 </style>
 </head>
 <body>
 <div id="app">
   <div id="stage">
     <div id="panes">
-      <div class="pane axial"    data-pane="axial"><canvas></canvas><div class="tag">Axial</div></div>
-      <div class="pane coronal"  data-pane="coronal"><canvas></canvas><div class="tag">Coronal</div></div>
+      <div class="pane axial"    data-pane="axial"><canvas></canvas><div class="tag">Axial</div>
+        <div class="ori t">A</div><div class="ori b">P</div><div class="ori l">R</div><div class="ori r">L</div></div>
+      <div class="pane coronal"  data-pane="coronal"><canvas></canvas><div class="tag">Coronal</div>
+        <div class="ori l">R</div><div class="ori r">L</div></div>
       <div class="pane sagittal" data-pane="sagittal"><canvas></canvas><div class="tag">Sagittal</div></div>
       <div id="boot">Building volume…<div id="bar"><i></i></div></div>
     </div>
   </div>
   <div id="side">
     <header>
-      <h1>CT Atlas</h1>
+      <h1>CT Paediatric Facial Structures Atlas</h1>
       <p id="subtitle"></p>
     </header>
-    <div id="tools">
-      <button id="allBtn">All</button>
-      <button id="noneBtn">None</button>
-    </div>
     <div id="list"></div>
     <footer>
-      <label class="opt"><input type="checkbox" id="crossChk" checked> Crosshairs</label>
-      <label class="opt"><input type="checkbox" id="fillChk"> Shade interiors</label>
       <div>Scroll a pane to move through it. Click to re-center the other two.</div>
     </footer>
   </div>
+</div>
+<div id="banner">
+  <img src="logos/smile.svg" alt="Smile">
+  <img src="logos/nihr.png" alt="NIHR">
+  <img src="logos/pros.jpg" alt="PROS">
 </div>
 <script src="viewer.js"></script>
 </body>
